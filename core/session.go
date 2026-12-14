@@ -1,8 +1,11 @@
 package core
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -338,7 +341,7 @@ const snapshotVersion = 1
 
 // sessionSnapshot is the JSON-serializable state of the SessionManager.
 type sessionSnapshot struct {
-	Sessions       map[string]*Session  `json:"sessions"`
+	Sessions       map[string]*Session  `json:"sessions,omitempty"`
 	ActiveSession  map[string]string    `json:"active_session"`
 	UserSessions   map[string][]string  `json:"user_sessions"`
 	Counter        int64                `json:"counter"`
@@ -352,6 +355,8 @@ type sessionSnapshot struct {
 // SessionManager supports multiple named sessions per user with active-session tracking.
 // It can persist state to a JSON file and reload on startup.
 type SessionManager struct {
+	createMu      sync.Mutex // independent of mu so arrivals can join the next disk write
+	creates       []*boundCreate
 	mu            sync.RWMutex
 	sessions      map[string]*Session
 	activeSession map[string]string
@@ -747,107 +752,96 @@ func (sm *SessionManager) deleteByIDLocked(id string) {
 
 // Save persists current state to disk. Safe to call from outside (e.g. after message processing).
 func (sm *SessionManager) Save() {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
 	sm.saveLocked()
 }
 
 func (sm *SessionManager) saveLocked() {
-	if sm.storePath == "" && !sm.storeCfg.usesJSONLChannel() {
-		return
+	if err := sm.persistLocked(); err != nil {
+		slog.Error("session: failed to persist", "path", sm.storePath, "error", err)
 	}
+}
 
+func (sm *SessionManager) persistLocked() error {
 	if sm.storeCfg.usesJSONLChannel() {
 		sm.appendJSONLChannelDeltas()
 	}
-
 	if sm.storePath == "" {
-		return
-	}
-
-	if sm.storeCfg.usesJSONLChannel() {
-		snap := sm.snapshotExcludingChannelKeys()
-		data, err := json.MarshalIndent(snap, "", "  ")
-		if err != nil {
-			slog.Error("session: failed to marshal", "error", err)
-			return
-		}
-		if len(snap.Sessions) == 0 && len(snap.UserSessions) == 0 {
-			return
-		}
-		if err := os.MkdirAll(filepath.Dir(sm.storePath), 0o755); err != nil {
-			slog.Error("session: failed to create dir", "error", err)
-			return
-		}
-		if err := AtomicWriteFile(sm.storePath, data, 0o644); err != nil {
-			slog.Error("session: failed to write", "path", sm.storePath, "error", err)
-		}
-		return
-	}
-
-	// Build a deep-copy snapshot to avoid racing with concurrent Session mutations.
-	snapSessions := make(map[string]*Session, len(sm.sessions))
-	for id, s := range sm.sessions {
-		s.mu.Lock()
-		agentSID := s.AgentSessionID
-		if agentSID == ContinueSession {
-			agentSID = ""
-			s.AgentSessionID = ""
-		}
-		snapSessions[id] = &Session{
-			AutomaticModel:          s.AutomaticModel,
-			ID:                      s.ID,
-			Name:                    s.Name,
-			CreatedBy:               s.CreatedBy,
-			AgentSessionID:          agentSID,
-			AgentType:               s.AgentType,
-			PastAgentSessionIDs:     append([]string(nil), s.PastAgentSessionIDs...),
-			History:                 append([]HistoryEntry(nil), s.History...),
-			CreatedAt:               s.CreatedAt,
-			UpdatedAt:               s.UpdatedAt,
-			ContextResourceVersions: cloneStringMap(s.ContextResourceVersions),
-		}
-		s.mu.Unlock()
-	}
-
-	// Auto-clear legacyData once every session has at least one tracked ID.
-	if sm.legacyData {
-		allTracked := true
-		for _, s := range snapSessions {
-			if s.AgentSessionID == "" && len(s.PastAgentSessionIDs) == 0 {
-				allTracked = false
-				break
-			}
-		}
-		if allTracked {
-			sm.legacyData = false
-			slog.Info("session: legacy data migration complete, filtering re-enabled")
-		}
-	}
-
-	snap := sessionSnapshot{
-		Sessions:       snapSessions,
-		ActiveSession:  sm.activeSession,
-		UserSessions:   sm.userSessions,
-		Counter:        sm.counter,
-		SessionNames:   sm.sessionNames,
-		UserMeta:       sm.userMeta,
-		PastIDTracking: true,
-		LegacyData:     sm.legacyData,
-		Version:        snapshotVersion,
-	}
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		slog.Error("session: failed to marshal", "error", err)
-		return
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(sm.storePath), 0o755); err != nil {
-		slog.Error("session: failed to create dir", "error", err)
-		return
+		return err
 	}
-	if err := AtomicWriteFile(sm.storePath, data, 0o644); err != nil {
-		slog.Error("session: failed to write", "path", sm.storePath, "error", err)
+	if sm.storeCfg.usesJSONLChannel() {
+		snap := sm.snapshotExcludingChannelKeys()
+		if len(snap.Sessions) == 0 && len(snap.UserSessions) == 0 {
+			return nil
+		}
+		data, err := json.Marshal(snap)
+		if err != nil {
+			return err
+		}
+		return AtomicWriteFile(sm.storePath, data, 0o644)
 	}
+	return atomicWrite(sm.storePath, 0o644, sm.writeSnapshot)
+}
+
+// Stream the existing JSON format. Only the current conversation and the indexes
+// need encoding buffers. Never hold a Session lock while waiting on the disk.
+func (sm *SessionManager) writeSnapshot(dst io.Writer) error {
+	w := bufio.NewWriterSize(dst, 128<<10)
+	w.WriteString(`{"sessions":{`)
+	var row bytes.Buffer
+	enc := json.NewEncoder(&row)
+	first, allTracked := true, true
+	for id, s := range sm.sessions {
+		if !first {
+			w.WriteByte(',')
+		}
+		first = false
+		key, err := json.Marshal(id)
+		if err != nil {
+			return err
+		}
+		w.Write(key)
+		w.WriteByte(':')
+		row.Reset()
+		s.mu.Lock()
+		if s.AgentSessionID == ContinueSession {
+			s.AgentSessionID = ""
+		}
+		if s.AgentSessionID == "" && len(s.PastAgentSessionIDs) == 0 {
+			allTracked = false
+		}
+		err = enc.Encode(s)
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if _, err = w.Write(row.Bytes()); err != nil {
+			return err
+		}
+	}
+	// Sessions is omitted from the metadata object: it was streamed above.
+	meta, err := json.Marshal(sessionSnapshot{
+		ActiveSession: sm.activeSession, UserSessions: sm.userSessions, Counter: sm.counter,
+		SessionNames: sm.sessionNames, UserMeta: sm.userMeta, PastIDTracking: true,
+		LegacyData: sm.legacyData && !allTracked, Version: snapshotVersion,
+	})
+	if err != nil {
+		return err
+	}
+	w.WriteString("},")
+	w.Write(meta[1:])
+	if err = w.Flush(); err != nil {
+		return err
+	}
+	if sm.legacyData && allTracked {
+		sm.legacyData = false
+		slog.Info("session: legacy data migration complete, filtering re-enabled")
+	}
+	return nil
 }
 
 func (sm *SessionManager) load() {

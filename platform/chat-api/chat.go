@@ -129,23 +129,26 @@ func (p *Platform) handleChatMessages(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		session, err = sessions.NewSessionWithID(sessionKey, id, "default")
+		session, err = sessions.NewBoundSession(r.Context(), sessionKey, engineSessionKey(channelKey, id), id, user)
 		if err != nil {
 			slog.Error("chat-api: create session", "error", err)
 			writeErr(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		session.SetCreatedBy(user)
 	} else {
-		session = p.findConversationInChannel(sessions, channelKey, body.ConversationID)
+		var err error
+		session, err = sessions.ActivateBoundSession(sessionKey, engineSessionKey(channelKey, body.ConversationID), body.ConversationID)
+		if err != nil {
+			slog.Error("chat-api: resume session", "error", err)
+			writeErr(w, http.StatusInternalServerError, "internal error")
+			return
+		}
 		if session == nil {
 			writeErr(w, http.StatusNotFound, "not found")
 			return
 		}
-		_, _ = sessions.SwitchSession(sessionKey, body.ConversationID)
 	}
 	engineSessionKey := engineSessionKey(channelKey, session.ID)
-	sessions.BindActiveSession(engineSessionKey, session.ID)
 
 	if p.busyPolicy == busyPolicyReject && session.Busy() {
 		writeErr(w, http.StatusConflict, "conversation busy")

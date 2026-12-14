@@ -857,3 +857,27 @@ func hasEvent(events []sseEvent, name string) bool {
 	}
 	return false
 }
+
+// A failed commit must not claim an SSE stream or launch the agent. The old
+// two-save path logged both failures, then started processing anyway.
+func TestChatMessagesFailsBeforeDispatchOnStoreError(t *testing.T) {
+	p := newTestPlatform(t, map[string]any{"token": "test"})
+	sm := core.NewSessionManager(t.TempDir()) // a directory cannot be replaced by a file
+	p.BindSessions(sm)
+	called := make(chan struct{}, 1)
+	p.setHandler(func(platform core.Platform, msg *core.Message) {
+		called <- struct{}{}
+		scp := platform.(core.StreamingCardPlatform)
+		card, _ := scp.CreateStreamingCard(context.Background(), msg.ReplyCtx)
+		_ = card.Finalize(context.Background(), "ok")
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat-messages", strings.NewReader(`{"query":"hi"}`))
+	setChatReadHeaders(req, "test")
+	req.Header.Set("X-Chat-API-User", "user_001")
+	req.Header.Set("Accept", "text/event-stream")
+	rec := newSafeResponseRecorder()
+	p.routes().ServeHTTP(rec, req)
+	if rec.Code() != http.StatusInternalServerError || len(called) != 0 || len(sm.ListSessions(testChannelSessionKey())) != 0 {
+		t.Fatalf("failed commit: HTTP %d, dispatches %d, sessions %d", rec.Code(), len(called), len(sm.ListSessions(testChannelSessionKey())))
+	}
+}

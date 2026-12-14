@@ -1,6 +1,7 @@
 package core
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -9,6 +10,14 @@ import (
 // temporary file in the same directory, syncing, then renaming over the target.
 // This prevents data loss / corruption on crash.
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWrite(path, perm, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// atomicWrite publishes the file only after the entire stream has been synced.
+func atomicWrite(path string, perm os.FileMode, write func(io.Writer) error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -16,7 +25,7 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	}
 	tmpPath := tmp.Name()
 
-	if _, err := tmp.Write(data); err != nil {
+	if err := write(tmp); err != nil {
 		tmp.Close()
 		os.Remove(tmpPath)
 		return err
